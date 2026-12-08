@@ -34,6 +34,8 @@ or `exit` to quit.
 | `connect` | No | Connect to a device by Bluetooth MAC address |
 | `disconnect` | No | Disconnect from the current device |
 | `read count` | Yes | Read the number of retained ToF events |
+| `watch count` | Yes | Print the receipt time and retained count for each live crossing notification |
+| `unwatch count` | Yes | Stop receiving live crossing notifications |
 | `read temperature` (`read temp`) | Yes | Read temperature (returns °C, °F, and K) |
 | `read humidity` | Yes | Read relative humidity |
 | `read ambient` | Yes | Display the latest cached temperature and relative humidity |
@@ -43,6 +45,22 @@ or `exit` to quit.
 | `write time` | Yes | Sync device base timestamp to system time |
 | `write time custom` | Yes | Write a custom base timestamp in milliseconds |
 | `download` | Yes | Download the ToF and ambient logs |
+| `demo` | No | Start the local presentation display in notification mode |
+| `demo poll` | No | Start the display with the 2 Hz Count polling fallback |
+| `demo reset` | No | Reset the presentation pass counter |
+| `demo stop` | No | Close the display server |
+
+Live crossing notifications require firmware with Count notifications and `CONFIG_APP_VL53_PAUSE_ON_BLE_CONNECTION=n`. The watch runs alongside other CLI commands and ends when the connection closes.
+
+### Live demonstration
+
+Run `demo` in the CLI, open the local URL it prints in a browser, and select **Full screen**. Connect to the sensor from the same CLI. The display follows the connection and retains its session count across reconnects. Each valid Count notification increments the display by one, including notifications carrying the same retained count. `watch count` can print those notifications in the terminal at the same time.
+
+The display shows Active for 10 seconds after the latest received crossing, then returns to Idle. Further crossings extend that window. The display uses the schedule commands (`0x30`–`0x35`) issued from this CLI session and the sensor's UTC clock to infer scheduled sleep. If the board already has a saved schedule, issue the relevant commands from the CLI to tell the display what is configured.
+
+Temperature and humidity show the latest cached readings. The demo reads them on connection and every three minutes. `sample ambient` refreshes the display immediately. To keep the cache updating during BLE connections, use `CONFIG_APP_SHT_PAUSE_ON_BLE_CONNECTION=n` and choose an appropriate `CONFIG_APP_SHT_READ_INTERVAL_MS` in the firmware build.
+
+Use `demo poll` as a fallback if notifications are unavailable. It reads Count twice a second and adds positive changes to the pass total. The fallback re-establishes its baseline after a disconnect or download.
 
 ### Download Output
 

@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>AZSensorSuite · Live demonstration</title>
+<style>
+:root {
+    font-family: "IBM Plex Mono", "Courier Prime", "Liberation Mono", monospace;
+    color: #151513;
+    --surface: #f3f2ef;
+    --accent: #5d5850;
+    --rule: #928f86;
+}
+* { box-sizing: border-box; }
+body {
+    margin: 0;
+    background: var(--surface);
+}
+body[data-state="idle"] { --surface: #fdfcf9; --accent: #8a4c07; }
+body[data-state="active"] { --surface: #edae48; --accent: #3b250d; --rule: #79541f; }
+body[data-state="sleep"] { --surface: #e9edf0; --accent: #3f535c; }
+main {
+    min-height: 100svh;
+    display: grid;
+    grid-template-rows: auto minmax(min-content, 1fr) auto;
+    padding: clamp(16px, 3.2vh, 38px) clamp(18px, 3vw, 60px);
+}
+.masthead, footer {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+}
+.masthead {
+    align-items: start;
+    padding-bottom: clamp(10px, 2vh, 20px);
+    border-bottom: 1px solid currentColor;
+}
+.status {
+    display: flex;
+    flex-direction: column;
+    gap: .25em;
+}
+.measure span {
+    font-size: clamp(.68rem, 1.1vw, 1rem);
+    text-transform: uppercase;
+}
+.status strong {
+    font-size: clamp(.95rem, 2.1vw, 2rem);
+    font-weight: 500;
+    text-transform: uppercase;
+}
+#state { color: var(--accent); }
+body[data-state="active"] #state {
+    font-weight: 700;
+    text-decoration: underline solid .12em;
+    text-underline-offset: .2em;
+}
+.connection { text-align: right; }
+.connection strong::before {
+    content: "";
+    display: inline-block;
+    width: .52em;
+    height: .52em;
+    margin-right: .5em;
+    border: 1px solid currentColor;
+    border-radius: 50%;
+    vertical-align: .08em;
+    background: currentColor;
+}
+body[data-state="disconnected"] .connection strong::before { background: transparent; }
+#ambient-status { color: #514e46; font-size: clamp(.68rem, 1.1vw, 1rem); }
+.count {
+    display: grid;
+    justify-items: center;
+    align-content: center;
+    padding: clamp(20px, 4vh, 56px) 0;
+}
+#count {
+    margin: 0;
+    font-family: "Inter", "Geist", "Liberation Sans", Arial, sans-serif;
+    font-size: min(calc(140vw / var(--digits, 5)), 59svh, 40rem);
+    font-weight: 800;
+    font-variant-numeric: lining-nums tabular-nums;
+    letter-spacing: .01em;
+    line-height: .85;
+}
+.leading-zeros { opacity: .35; }
+footer {
+    align-items: end;
+    flex-wrap: wrap;
+    padding-top: clamp(10px, 2vh, 20px);
+    border-top: 3px double var(--rule);
+}
+.environment { display: flex; flex-wrap: wrap; gap: .55rem clamp(22px, 4vw, 72px); }
+.measure { display: grid; gap: .18em; }
+.measure strong, .identity strong {
+    font-size: clamp(1.2rem, 2.6vw, 2.55rem);
+    font-weight: 500;
+}
+#ambient-status { flex-basis: 100%; }
+.identity { display: grid; justify-items: end; gap: .32em; margin-left: auto; }
+button {
+    background: transparent;
+    color: inherit;
+    border: 0;
+    border-bottom: 1px solid currentColor;
+    border-radius: 0;
+    padding: .15em 0;
+    font: inherit;
+    font-size: clamp(.72rem, 1.1vw, 1rem);
+    cursor: pointer;
+}
+button:hover, button:focus-visible { color: var(--accent); }
+@media (max-width: 580px) {
+    .masthead { gap: .55rem; }
+    .connection { max-width: 50%; }
+    #count { font-size: min(calc(132vw / var(--digits, 5)), 54svh, 40rem); }
+}
+</style>
+</head>
+<body data-state="disconnected">
+<main>
+    <header class="masthead">
+        <div class="status">
+            <strong id="state">Disconnected</strong>
+        </div>
+        <div class="status connection">
+            <strong id="connection">Disconnected</strong>
+        </div>
+    </header>
+    <section class="count" aria-label="Detection count">
+        <h1 id="count" aria-label="0"><span id="leading-zeros" class="leading-zeros" aria-hidden="true">0000</span><span id="count-value" aria-hidden="true">0</span></h1>
+    </section>
+    <footer>
+        <section class="environment" aria-label="Ambient conditions">
+            <div class="measure"><strong id="temperature">—</strong><span>Temperature</span></div>
+            <div class="measure"><strong id="humidity">—</strong><span>Relative humidity</span></div>
+            <div id="ambient-status">Awaiting readings</div>
+        </section>
+        <div class="identity">
+            <strong>AZSensorSuite</strong>
+            <button type="button" id="fullscreen">Toggle full screen</button>
+        </div>
+    </footer>
+</main>
+<script>
+const states = {
+    disconnected: "Disconnected", sleep: "Sleep", idle: "Idle",
+    active: "Active",
+};
+const element = (id) => document.getElementById(id);
+const fullscreen = element("fullscreen");
+fullscreen.hidden = !document.fullscreenEnabled;
+fullscreen.addEventListener("click", async () => {
+    try {
+        if (document.fullscreenElement) await document.exitFullscreen();
+        else await document.documentElement.requestFullscreen();
+    } catch {
+        fullscreen.textContent = "Use browser full screen";
+    }
+});
+async function refresh() {
+    try {
+        const response = await fetch("/state", {cache: "no-store", signal: AbortSignal.timeout(3000)});
+        if (!response.ok) throw new Error("Display connection failed");
+        const data = await response.json();
+        const count = String(data.count);
+        document.body.dataset.state = data.state;
+        element("state").textContent = states[data.state];
+        element("connection").textContent = data.state === "disconnected" ? "Disconnected" : "Connected";
+        element("leading-zeros").textContent = "0".repeat(Math.max(0, 5 - count.length));
+        element("count-value").textContent = count;
+        element("count").setAttribute("aria-label", count);
+        element("count").style.setProperty("--digits", Math.max(5, count.length));
+        element("temperature").textContent = data.ambient ? data.ambient[0] + " °C" : "—";
+        element("humidity").textContent = data.ambient ? data.ambient[1] + " %" : "—";
+        const ambientStatus = data.ambient
+            ? (data.ambient_stale ? "Readings stale" : "")
+            : "Awaiting readings";
+        element("ambient-status").textContent = ambientStatus;
+        element("ambient-status").hidden = !ambientStatus;
+    } catch {
+        document.body.dataset.state = "disconnected";
+        element("state").textContent = "Disconnected";
+        element("connection").textContent = "Disconnected";
+        element("ambient-status").textContent = "Display offline";
+        element("ambient-status").hidden = false;
+    } finally {
+        setTimeout(refresh, 150);
+    }
+}
+refresh();
+</script>
+</body>
+</html>

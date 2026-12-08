@@ -90,6 +90,8 @@
 #define CMND_STREAM_STOP            0x11
 #define CMND_LOG_CLEAR              0x13
 #define CMND_FW_VER                 0x20
+#define CMND_AMBIENT_SAMPLE         0x21
+#define CMND_AMBIENT_SAMPLE_STATUS  0x22
 #define CMND_SCHEDULE_8_16          0x30
 #define CMND_SCHEDULE_8_18          0x31
 #define CMND_SCHEDULE_9_21          0x32
@@ -122,6 +124,14 @@ struct schedule_state {
     bool vl53_sched_off; /* true when sensor is powered down outside business hours */
 };
 
+enum ambient_sample_status {
+    AMBIENT_SAMPLE_IDLE        = 0,
+    AMBIENT_SAMPLE_PENDING     = 2,
+    AMBIENT_SAMPLE_COMPLETE    = 3,
+    AMBIENT_SAMPLE_FAILED      = 4,
+    AMBIENT_SAMPLE_UNAVAILABLE = 5,
+};
+
 /* ════════════════════════════════════════════════════════════════
  * Forward declarations
  * ════════════════════════════════════════════════════════════════ */
@@ -140,6 +150,7 @@ static int  save_schedule_settings(void);
 
 #if IS_ENABLED(CONFIG_APP_SHT_ENABLE)
 static void ambient_work_handler(struct k_work *work);
+static void ambient_sample_work_handler(struct k_work *work);
 #endif
 
 static void wdt_feed_work_handler(struct k_work *work);
@@ -244,9 +255,11 @@ K_WORK_DELAYABLE_DEFINE(vl53_sched_reinit_work, vl53_sched_reinit_work_handler);
 #if IS_ENABLED(CONFIG_APP_SHT_ENABLE)
 static const struct device *const sht30_dev = DEVICE_DT_GET(DT_NODELABEL(sht30));
 static atomic_t          ambient_paused  = ATOMIC_INIT(0);
+static atomic_t          ambient_sample_status = ATOMIC_INIT(AMBIENT_SAMPLE_IDLE);
 static volatile int32_t  last_temp_cdeg  = 0;  /* °C × 100 */
 static volatile uint32_t last_humid_cpct = 0;  /* %RH × 100 */
 K_WORK_DELAYABLE_DEFINE(ambient_work, ambient_work_handler);
+K_WORK_DEFINE(ambient_sample_work, ambient_sample_work_handler);
 #endif
 
 /* Error LED */
@@ -488,9 +501,9 @@ static void on_connected(struct bt_conn *conn_c, uint8_t err)
         }
     }
 
-#if IS_ENABLED(CONFIG_APP_SHT_ENABLE)
-    k_work_cancel_delayable(&ambient_work);
+#if IS_ENABLED(CONFIG_APP_SHT_PAUSE_ON_BLE_CONNECTION)
     atomic_set(&ambient_paused, true);
+    k_work_cancel_delayable(&ambient_work);
 #endif
 }
 
@@ -505,6 +518,7 @@ static void on_disconnected(struct bt_conn *conn_dc, uint8_t reason)
         bt_conn_unref(conn);
         conn = NULL;
     }
+    sense_service_clear_count_notifications();
     k_mutex_unlock(&conn_mutex);
 
     if (clear_bond_on_disconnect) {
@@ -519,7 +533,7 @@ static void on_disconnected(struct bt_conn *conn_dc, uint8_t reason)
         k_work_reschedule_for_queue(&sensor_wq, &vl53_sched_reinit_work, K_MSEC(10));
     }
 
-#if IS_ENABLED(CONFIG_APP_SHT_ENABLE)
+#if IS_ENABLED(CONFIG_APP_SHT_PAUSE_ON_BLE_CONNECTION)
     atomic_set(&ambient_paused, false);
     k_work_reschedule_for_queue(&sensor_wq, &ambient_work, K_NO_WAIT);
 #endif
@@ -911,6 +925,15 @@ static void counter_work_handler(struct k_work *work)
     carry_ms = total_delta_s > INT32_MAX ? 999 : total_delta_ms % 1000;
     last_event_unix = timestamp_unix;
 
+    k_mutex_lock(&conn_mutex, K_FOREVER);
+    if (conn) {
+        ret = sense_service_object_count_notify(conn, log_total_stamp_count());
+        if (ret && ret != -EACCES) {
+            LOG_WRN("Failed to queue Count notification: %d", ret);
+        }
+    }
+    k_mutex_unlock(&conn_mutex);
+
     if (delta_unix_ms > LOG_PERSIST_DELAY_MS) {
         ret = log_persist_state(last_event_unix, carry_ms, get_current_timestamp());
         if (ret) {
@@ -925,14 +948,8 @@ static void counter_work_handler(struct k_work *work)
  * ════════════════════════════════════════════════════════════════ */
 
 #if IS_ENABLED(CONFIG_APP_SHT_ENABLE)
-static void ambient_work_handler(struct k_work *work)
+static int ambient_sample(bool log_sample)
 {
-    ARG_UNUSED(work);
-
-    if (atomic_get(&ambient_paused)) {
-        return;
-    }
-
     struct sensor_value temp, humidity;
 
     k_mutex_lock(&i2c22_mutex, K_FOREVER);
@@ -943,7 +960,7 @@ static void ambient_work_handler(struct k_work *work)
         LOG_ERR("SHT30 fetch failed: %d", err);
         pm_i2c22_put_or_fatal();
         k_mutex_unlock(&i2c22_mutex);
-        goto reschedule;
+        return err;
     }
 
     err = sensor_channel_get(sht30_dev, SENSOR_CHAN_AMBIENT_TEMP, &temp);
@@ -956,7 +973,7 @@ static void ambient_work_handler(struct k_work *work)
 
     if (err) {
         LOG_ERR("SHT30 channel read failed: %d", err);
-        goto reschedule;
+        return err;
     }
 
     last_temp_cdeg  = temp.val1 * 100 + temp.val2 / 10000;
@@ -965,6 +982,10 @@ static void ambient_work_handler(struct k_work *work)
     LOG_DBG("SHT30: %d.%02d C  %u.%02u %%RH",
             temp.val1, temp.val2 / 10000,
             humidity.val1, humidity.val2 / 10000);
+
+    if (!log_sample) {
+        return 0;
+    }
 
     uint8_t sample[2];
     sample[0] = (int8_t)CLAMP(temp.val1,      -128, 127);
@@ -976,9 +997,27 @@ static void ambient_work_handler(struct k_work *work)
     } else if (err) {
         LOG_ERR("rb_ambient_put failed: %d", err);
     }
+    return 0;
+}
 
-reschedule:
+static void ambient_work_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+
+    if (atomic_get(&ambient_paused)) {
+        return;
+    }
+
+    ambient_sample(true);
     k_work_schedule_for_queue(&sensor_wq, &ambient_work, K_MSEC(AMBIENT_PERIOD_MS));
+}
+
+static void ambient_sample_work_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+
+    int err = ambient_sample(false);
+    atomic_set(&ambient_sample_status, err ? AMBIENT_SAMPLE_FAILED : AMBIENT_SAMPLE_COMPLETE);
 }
 #endif
 
@@ -1034,6 +1073,27 @@ static uint8_t main_cmnd_cb(uint8_t command)
 
     case CMND_FW_VER:
         return FW_VERSION;
+
+    case CMND_AMBIENT_SAMPLE:
+#if IS_ENABLED(CONFIG_APP_SHT_ENABLE)
+        if (atomic_get(&ambient_sample_status) != AMBIENT_SAMPLE_PENDING) {
+            atomic_set(&ambient_sample_status, AMBIENT_SAMPLE_PENDING);
+            if (k_work_submit_to_queue(&sensor_wq, &ambient_sample_work) < 0) {
+                atomic_set(&ambient_sample_status, AMBIENT_SAMPLE_FAILED);
+                return AMBIENT_SAMPLE_FAILED;
+            }
+        }
+        return AMBIENT_SAMPLE_PENDING;
+#else
+        return AMBIENT_SAMPLE_UNAVAILABLE;
+#endif
+
+    case CMND_AMBIENT_SAMPLE_STATUS:
+#if IS_ENABLED(CONFIG_APP_SHT_ENABLE)
+        return (uint8_t)atomic_get(&ambient_sample_status);
+#else
+        return AMBIENT_SAMPLE_UNAVAILABLE;
+#endif
 
     case CMND_SCHEDULE_8_16:
     case CMND_SCHEDULE_8_18:

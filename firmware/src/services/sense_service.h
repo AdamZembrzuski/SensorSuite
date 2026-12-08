@@ -21,6 +21,8 @@
 
 #include <zephyr/types.h>
 
+struct bt_conn;
+
 /* ════════════════════════════════════════════════════════════════
  * Definitions
  * ════════════════════════════════════════════════════════════════ */
@@ -98,14 +100,19 @@ struct sense_cb {
 int sense_service_init(struct sense_cb *callbacks);
 
 /**
- * @brief Send a notification on the object count characteristic.
+ * @brief Queue a notification on the object count characteristic.
  *
+ * @param conn          Connected peer. The queue takes its own reference.
  * @param object_count  Current object count value.
  *
- * @retval 0        Success.
+ * @retval 0        Notification queued.
  * @retval -EACCES  Notifications are not enabled by the connected peer.
+ * @retval -ENOMSG  Notification queue is full.
  */
-int sense_service_object_count_notify(uint32_t object_count);
+int sense_service_object_count_notify(struct bt_conn *conn, uint32_t object_count);
+
+/** @brief Discard queued Count notifications after the peer disconnects. */
+void sense_service_clear_count_notifications(void);
 
 /**
  * @brief Send a notification on the temperature characteristic.

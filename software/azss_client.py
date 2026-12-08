@@ -24,6 +24,11 @@ from typing import Optional, Callable, Dict, Any, List
 from bleak import BleakClient, BleakScanner
 from bleak.backends.device import BLEDevice
 
+if __package__:
+    from .azss_demo import DemoDisplay
+else:
+    from azss_demo import DemoDisplay
+
 # ============================================================================
 # Constants
 # ============================================================================
@@ -198,13 +203,20 @@ class AzssSession:
         self._disconnect_event = asyncio.Event()
         self._lock = asyncio.Lock()
         self._command_lock = asyncio.Lock()
+        self._count_watch_lock = asyncio.Lock()
+        self._count_listeners: Dict[str, Callable[[int], None]] = {}
+        self._count_subscription: Optional[Callable[[int, bytearray], None]] = None
+        self.demo = DemoDisplay(self)
 
     async def __aenter__(self) -> "AzssSession":
         return self
 
     async def __aexit__(self, *_: Any) -> None:
-        if self.is_connected:
-            await self.disconnect()
+        try:
+            await self.demo.stop()
+        finally:
+            if self.is_connected:
+                await self.disconnect()
 
     @property
     def is_connected(self) -> bool:
@@ -252,7 +264,11 @@ class AzssSession:
 
         for attempt in range(1, CONNECT_RETRIES + 1):
             self._disconnect_event.clear()
-            def on_disconnect(_: BleakClient) -> None:
+            def on_disconnect(disconnected: BleakClient) -> None:
+                if self._client is disconnected:
+                    self._count_listeners.clear()
+                    self._count_subscription = None
+                    self.demo.connection_lost()
                 self._disconnect_event.set()
                 warn("Unexpected disconnect.")
 
@@ -285,6 +301,9 @@ class AzssSession:
     async def disconnect(self) -> bool:
         if self._client is None:
             return False
+        self._count_listeners.clear()
+        self._count_subscription = None
+        self.demo.connection_lost()
         try:
             await self._client.disconnect()
             return True
@@ -327,6 +346,8 @@ class AzssSession:
             reply = await self.read_char(COMMAND_UUID)
         if len(reply) != 1:
             raise RuntimeError("Invalid BLE command reply length")
+        if reply[0] == 0:
+            self.demo.command_succeeded(command)
         return reply[0]
 
     async def sample_ambient(self) -> tuple[int, int]:
@@ -363,6 +384,50 @@ class AzssSession:
         if self._client and self._client.is_connected:
             async with self._lock:
                 await self._client.stop_notify(uuid_str)
+
+    async def watch_count(self, on_count: Callable[[int], None], listener: str = "cli") -> bool:
+        loop = asyncio.get_running_loop()
+        client = self._client
+
+        def deliver(data: bytes) -> None:
+            if self._count_subscription is not handler or not self.is_connected:
+                return
+            if len(data) != 4:
+                warn(f"Invalid Count notification length: {len(data)}")
+                return
+            count = int.from_bytes(data, "little", signed=False)
+            for callback in tuple(self._count_listeners.values()):
+                callback(count)
+
+        def handler(_sender: int, data: bytearray) -> None:
+            loop.call_soon_threadsafe(deliver, bytes(data))
+
+        async with self._count_watch_lock:
+            if listener in self._count_listeners:
+                return False
+            needs_subscription = not self._count_listeners
+            self._count_listeners[listener] = on_count
+            if needs_subscription:
+                self._count_subscription = handler
+                try:
+                    await self.start_notify(COUNT_UUID, handler)
+                    if self._client is not client or not self.is_connected:
+                        raise RuntimeError("Disconnected while subscribing to Count")
+                except BaseException:
+                    self._count_subscription = None
+                    self._count_listeners.pop(listener, None)
+                    raise
+            return True
+
+    async def unwatch_count(self, listener: str = "cli") -> bool:
+        async with self._count_watch_lock:
+            if listener not in self._count_listeners:
+                return False
+            if len(self._count_listeners) == 1:
+                await self.stop_notify(COUNT_UUID)
+                self._count_subscription = None
+            self._count_listeners.pop(listener, None)
+            return True
 
 # ============================================================================
 # Notification queue (thread‑safe)
@@ -473,7 +538,7 @@ class BulkDownloader:
         queue, on_notify = make_notify_queue()
         await self.session.start_notify(BULK_UUID, on_notify)
         await asyncio.sleep(0.8)
-        await self.session.write_char(COMMAND_UUID, bytes([BleCmd.STREAM_START]))
+        await self.session.run_command(BleCmd.STREAM_START)
 
         gc.disable()   # Prevent GC pauses from breaking the BLE link
         try:
@@ -484,7 +549,7 @@ class BulkDownloader:
             with contextlib.suppress(Exception):
                 await self.session.stop_notify(BULK_UUID)
             with contextlib.suppress(Exception):
-                await self.session.write_char(COMMAND_UUID, bytes([BleCmd.STREAM_STOP]))
+                await self.session.run_command(BleCmd.STREAM_STOP)
             if self.session.is_connected:
                 with contextlib.suppress(Exception):
                     await asyncio.sleep(0.2)
@@ -614,6 +679,21 @@ async def cmd_read_count(s: AzssSession) -> None:
     count = int.from_bytes(data, "little", signed=False)
     info(f"Object count: {count}")
 
+async def cmd_watch_count(s: AzssSession) -> None:
+    def on_count(count: int) -> None:
+        info(f"{time.strftime('%H:%M:%S')} Detection | Object count: {count}")
+
+    if await s.watch_count(on_count):
+        info("Watching Count notifications. Run 'unwatch count' to stop.")
+    elif s.is_connected:
+        info("Already watching Count notifications.")
+
+async def cmd_unwatch_count(s: AzssSession) -> None:
+    if await s.unwatch_count():
+        info("Stopped watching Count notifications.")
+    else:
+        info("Count notifications are not being watched.")
+
 def print_temperature(c: int) -> None:
     info(f"Temperature: {c} °C / {9*c/5+32:.1f} °F / {c+273.15:.1f} K")
 
@@ -641,6 +721,7 @@ async def cmd_sample_ambient(s: AzssSession) -> None:
     except asyncio.TimeoutError:
         raise RuntimeError("Timed out waiting for a fresh ambient sample") from None
     print_ambient(temp, humidity)
+    s.demo.update_ambient(temp, humidity)
 
 async def cmd_read_time(s: AzssSession) -> None:
     raw = await s.read_char(CURR_TIMESTAMP_UUID)
@@ -650,6 +731,7 @@ async def cmd_read_time(s: AzssSession) -> None:
 async def cmd_write_time(s: AzssSession) -> None:
     now_ms = int(time.time() * 1000)
     await s.write_char(BASE_TIMESTAMP_UUID, now_ms.to_bytes(8, "little", signed=True))
+    s.demo.update_clock(now_ms)
     info(f"Base timestamp set to {now_ms} ms")
 
 async def cmd_write_custom_time(s: AzssSession) -> None:
@@ -660,6 +742,7 @@ async def cmd_write_custom_time(s: AzssSession) -> None:
         error("Invalid integer.")
         return
     await s.write_char(BASE_TIMESTAMP_UUID, ms.to_bytes(8, "little", signed=True))
+    s.demo.update_clock(ms)
     info(f"Base timestamp set to {ms} ms")
 
 async def cmd_write_command(s: AzssSession) -> None:
@@ -676,10 +759,29 @@ async def cmd_download(s: AzssSession) -> None:
     dl = BulkDownloader(s, total_timeout=DOWNLOAD_TOTAL_TIMEOUT)
     stamps_path = CSV_DIR / "stamps.csv"
     ambient_path = CSV_DIR / "ambient.csv"
+    s.demo.set_download_active(True)
     try:
         await dl.run(stamps_path, ambient_path)
     except Exception as e:
         error(f"Download failed: {e}")
+    finally:
+        s.demo.set_download_active(False)
+
+async def cmd_demo(s: AzssSession) -> None:
+    url = await s.demo.start()
+    info(f"Open {url} in your browser and select Full screen.")
+
+async def cmd_demo_poll(s: AzssSession) -> None:
+    url = await s.demo.start(poll=True)
+    info(f"Polling fallback enabled. Open {url} in your browser.")
+
+async def cmd_demo_reset(s: AzssSession) -> None:
+    s.demo.reset()
+    info("Demo count reset.")
+
+async def cmd_demo_stop(s: AzssSession) -> None:
+    await s.demo.stop()
+    info("Demo stopped.")
 
 # Command registry
 COMMANDS: Dict[str, tuple[Callable, bool, tuple[str, ...]]] = {
@@ -687,6 +789,8 @@ COMMANDS: Dict[str, tuple[Callable, bool, tuple[str, ...]]] = {
     "connect":           (cmd_connect,           False, ()),
     "disconnect":        (cmd_disconnect,        False, ()),
     "read count":        (cmd_read_count,        True,  ("read people", "read objects")),
+    "watch count":       (cmd_watch_count,       True,  ()),
+    "unwatch count":     (cmd_unwatch_count,     True,  ()),
     "read temperature":  (cmd_read_temp,         True,  ("read temp",)),
     "read humidity":     (cmd_read_humidity,     True,  ("read rh", "read humid")),
     "read ambient":      (cmd_read_ambient,      True,  ()),
@@ -696,6 +800,10 @@ COMMANDS: Dict[str, tuple[Callable, bool, tuple[str, ...]]] = {
     "write time custom": (cmd_write_custom_time, True,  ()),
     "write":             (cmd_write_command,     True,  ()),
     "download":          (cmd_download,          True,  ()),
+    "demo":              (cmd_demo,              False, ()),
+    "demo poll":         (cmd_demo_poll,         False, ()),
+    "demo reset":        (cmd_demo_reset,        False, ()),
+    "demo stop":         (cmd_demo_stop,         False, ()),
 }
 
 CMD_ALIAS_MAP: Dict[str, str] = {}

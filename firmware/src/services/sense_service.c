@@ -10,7 +10,9 @@
  * @brief GATT service declaration and characteristic handlers.
  */
 
+#include <zephyr/kernel.h>
 #include <zephyr/types.h>
+#include <zephyr/logging/log.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
@@ -20,6 +22,12 @@
 
 #include "sense_service.h"
 #include "time_service.h"
+
+LOG_MODULE_REGISTER(sense_service);
+
+#define COUNT_NOTIFY_QUEUE_SIZE  16
+#define COUNT_NOTIFY_MAX_RETRIES 3
+#define COUNT_NOTIFY_RETRY_MS    50
 
 /* ════════════════════════════════════════════════════════════════
  * State
@@ -32,6 +40,18 @@ static int64_t  timestamp    = 0;
 static uint8_t  cmnd_ret     = 0;
 
 static struct sense_cb sense_cb;
+static const struct bt_gatt_attr *count_attr;
+
+struct count_notification {
+    struct bt_conn *conn;
+    uint32_t count;
+};
+
+K_MSGQ_DEFINE(count_notifications, sizeof(struct count_notification),
+              COUNT_NOTIFY_QUEUE_SIZE, __alignof__(struct count_notification));
+
+static void count_notify_work_handler(struct k_work *work);
+K_WORK_DELAYABLE_DEFINE(count_notify_work, count_notify_work_handler);
 
 /* ════════════════════════════════════════════════════════════════
  * CCC handlers
@@ -192,6 +212,44 @@ BT_GATT_SERVICE_DEFINE(sense_service_svc,
 );
 
 /* ════════════════════════════════════════════════════════════════
+ * Count notifications
+ * ════════════════════════════════════════════════════════════════ */
+
+static void count_notify_work_handler(struct k_work *work)
+{
+    ARG_UNUSED(work);
+
+    /* Only this work item owns the notification currently being sent. */
+    static struct count_notification pending;
+    static uint8_t retries;
+
+    if (!pending.conn && k_msgq_get(&count_notifications, &pending, K_NO_WAIT)) {
+        return;
+    }
+
+    if (bt_gatt_is_subscribed(pending.conn, count_attr, BT_GATT_CCC_NOTIFY)) {
+        uint32_t value = sys_cpu_to_le32(pending.count);
+        int err = bt_gatt_notify(pending.conn, count_attr, &value, sizeof(value));
+        if ((err == -ENOMEM || err == -EAGAIN) && retries < COUNT_NOTIFY_MAX_RETRIES) {
+            retries++;
+            k_work_reschedule(&count_notify_work, K_MSEC(COUNT_NOTIFY_RETRY_MS));
+            return;
+        }
+        if (err && err != -ENOTCONN) {
+            LOG_WRN("Count notification failed: %d", err);
+        }
+    }
+
+    bt_conn_unref(pending.conn);
+    pending.conn = NULL;
+    retries = 0;
+
+    if (k_msgq_num_used_get(&count_notifications) > 0) {
+        k_work_schedule(&count_notify_work, K_NO_WAIT);
+    }
+}
+
+/* ════════════════════════════════════════════════════════════════
  * Public API
  * ════════════════════════════════════════════════════════════════ */
 
@@ -202,6 +260,37 @@ int sense_service_init(struct sense_cb *callbacks)
     }
 
     sense_cb = *callbacks;
+    count_attr = bt_gatt_find_by_uuid(sense_service_svc.attrs, sense_service_svc.attr_count,
+                                     BT_COUNT_UUID);
+    return count_attr ? 0 : -ENOENT;
+}
 
+int sense_service_object_count_notify(struct bt_conn *conn, uint32_t object_count)
+{
+    if (!bt_gatt_is_subscribed(conn, count_attr, BT_GATT_CCC_NOTIFY)) {
+        return -EACCES;
+    }
+
+    struct count_notification notification = {
+        .conn = bt_conn_ref(conn),
+        .count = object_count,
+    };
+    int err = k_msgq_put(&count_notifications, &notification, K_NO_WAIT);
+    if (err) {
+        bt_conn_unref(notification.conn);
+        return err;
+    }
+
+    k_work_schedule(&count_notify_work, K_NO_WAIT);
     return 0;
+}
+
+void sense_service_clear_count_notifications(void)
+{
+    struct count_notification notification;
+    while (k_msgq_get(&count_notifications, &notification, K_NO_WAIT) == 0) {
+        bt_conn_unref(notification.conn);
+    }
+    /* Release any in-flight retry for the disconnected peer promptly. */
+    k_work_reschedule(&count_notify_work, K_NO_WAIT);
 }

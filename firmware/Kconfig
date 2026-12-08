@@ -114,6 +114,15 @@ config APP_SHT_READ_INTERVAL_MS
     help
       Interval between SHT30 ambient samples in milliseconds.
 
+config APP_SHT_PAUSE_ON_BLE_CONNECTION
+    bool "Pause SHT30 Sampling During BLE Connections"
+    default y
+    depends on APP_SHT_ENABLE
+    help
+      Pause periodic ambient sampling while a BLE connection is active
+      and resume on disconnect. Disable to keep sampling and logging
+      ambient readings during a connection.
+
 config APP_BOARD_IS_PROD
     bool "Target Production PCB"
     default y
